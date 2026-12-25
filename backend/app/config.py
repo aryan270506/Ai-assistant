@@ -31,7 +31,18 @@ class Config(BaseSettings):
     wake_phrase: str = Field("hello universe", min_length=4)
     wake_word_model_path: str = ""
     stt_provider: Literal["local"] = "local"
-    tts_provider: Literal["local"] = "local"
+    tts_provider: Literal["elevenlabs", "local"] = "elevenlabs"
+    tts_fallback_provider: Literal["local", "none"] = "local"
+    elevenlabs_api_key: SecretStr = SecretStr("")
+    elevenlabs_model: str = "eleven_v3"
+    elevenlabs_voice_en: str = "DXFkLCBUTmvXpp2QwZjA"
+    elevenlabs_voice_hi: str = "puSx6jKmsrGQMNOlBw1X"
+    elevenlabs_voice_mr: str = "oIhZlnorjQiJ5jF7X73a"
+    elevenlabs_voice_kn: str = "K9wMnqOxfnDmtKBIH8oT"
+    elevenlabs_output_format: str = "pcm_24000"
+    elevenlabs_streaming: bool = True
+    elevenlabs_buffer_size: int = Field(8, ge=2, le=32)
+    elevenlabs_timeout: float = Field(15.0, gt=0, le=60)
     enable_web_search: bool = True
     enable_memory: bool = True
     enable_camera: bool = True
@@ -86,10 +97,12 @@ class Preferences(BaseModel):
     voice_en: str = Field("auto", max_length=80)
     voice_hi: str = Field("auto", max_length=80)
     voice_mr: str = Field("auto", max_length=80)
+    voice_kn: str = Field("auto", max_length=80)
     speed: float = Field(1.15, ge=0.8, le=1.6)
     speed_en: float = Field(1.15, ge=0.8, le=1.6)
     speed_hi: float = Field(1.10, ge=0.8, le=1.6)
     speed_mr: float = Field(1.10, ge=0.8, le=1.6)
+    speed_kn: float = Field(1.08, ge=0.8, le=1.6)
     volume: float = Field(0.85, ge=0.0, le=1.0)
     language: str = "en"
     detect: bool = True
@@ -104,8 +117,8 @@ class Preferences(BaseModel):
     echo_cancellation: bool = True
     speaker_mode: SpeakerMode = "off"
     speaker_threshold: float = Field(0.58, ge=0.30, le=0.90)
-    allow_natural_interrupt: bool = False
-    interrupt_sensitivity: float = Field(0.80, ge=0.50, le=0.95)
+    allow_natural_interrupt: bool = True
+    interrupt_sensitivity: float = Field(0.65, ge=0.50, le=0.95)
     diagnostics: bool = False
 
     @field_validator("language")

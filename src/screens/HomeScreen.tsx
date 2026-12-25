@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { motion } from 'framer-motion'
 import { useAssistantState } from '../hooks/useAssistantState'
 import { StatusBar } from '../components/statusbar/StatusBar'
@@ -16,7 +16,14 @@ export function HomeScreen() {
   const { mode, message } = useAssistantState()
   const hasVoiceMeter = mode === 'listening' || mode === 'speaking'
   const {cameraPrompt,deletion,info}=useSession()
-  const prompt = mode==='sleeping' && info ? 'Say “'+(info.wakePhrase==='hello universe'?'Hello UniVerse':info.wakePhrase)+'”' : message
+  const connected = useSession(s=>s.connected)
+  useEffect(()=>{
+    if (!connected) return
+    const frame = requestAnimationFrame(()=>send('ui.ready'))
+    return ()=>cancelAnimationFrame(frame)
+  },[connected])
+  const needsProfile = info?.settings.speaker_mode==='owner' && !info.speaker?.enrolled && info.settings.mic
+  const prompt = needsProfile && (mode==='sleeping' || mode==='idle') ? 'Register your voice in Settings' : mode==='sleeping' && info ? 'Say “'+(info.wakePhrase==='hello universe'?'Hello UniVerse':info.wakePhrase)+'”' : message
   const show = panel || (deletion?'settings':cameraPrompt?'camera':null)
   const close = () => {
     if (show==='camera') send('camera.close')

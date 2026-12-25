@@ -5,7 +5,7 @@ if (!existsSync('backend/.venv/bin/python')) {
   console.error('Run bash backend/scripts/install.sh first.')
   process.exit(1)
 }
-const api = spawn('./.venv/bin/python', ['-m','app.main'], { cwd:'backend', stdio:'inherit' })
+const api = spawn('./.venv/bin/python', ['-m','scripts.supervise'], { cwd:'backend', stdio:'inherit' })
 const web = spawn(process.execPath,['node_modules/vite/bin/vite.js','--host','127.0.0.1','--strictPort'],{stdio:'inherit'})
 let stopping = false
 function stop(code) {

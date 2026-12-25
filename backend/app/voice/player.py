@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 import time
 from typing import Callable
 
@@ -20,6 +21,8 @@ import numpy as np
 from app.voice.dsp import normalize_and_limit, resample_audio, trim_silence
 
 TARGET_STREAM_RATE = 24000
+HOLD_TIMEOUT_S = 2.5
+log = logging.getLogger("universe.voice.player")
 
 
 class AudioPlayer:
@@ -39,26 +42,71 @@ class AudioPlayer:
         self.underruns = 0
         self.last_error = ""
         self.queue_depth = 0
+        self.last_gap_ms = 0.0
+        self.max_gap_ms = 0.0
+        self.stream_opens = 0
         self._lock = asyncio.Lock()
         self._generation = 0
+        self._pending = None
+        self._resume = asyncio.Event()
+        self._resume.set()
+
+    def hold(self, turn):
+        """Preserve the playback cursor while a possible interruption is decoded."""
+        if self.playing and self._pending is None:
+            self._pending = turn
+            self._resume.clear()
+            log.debug("playback_hold gen=%d", self._generation)
+            return True
+        return False
+
+    def release(self, turn=None):
+        if turn is None or self._pending is turn:
+            was_held = self._pending is not None
+            self._pending = None
+            self._resume.set()
+            if was_held:
+                log.debug("playback_release gen=%d", self._generation)
 
     def _close_stream(self) -> None:
         stream = self.stream
         self.stream = None
         if stream is not None:
-            try:
-                stream.abort()
-            except Exception:
-                pass
+            if getattr(stream, "active", True):
+                try:
+                    stream.abort()
+                except Exception:
+                    pass
             try:
                 stream.close()
             except Exception:
                 pass
 
+    def _candidate_rates(self, requested: int, device: int | None) -> list[int]:
+        import sounddevice as sd
+
+        candidates: list[int] = []
+        # Query device native rate first on macOS to avoid AUHAL -10851 / -50 mismatches.
+        try:
+            info = sd.query_devices(device, kind="output")
+            native = int(round(float(info.get("default_samplerate", 0))))
+            if native >= 8000:
+                if sys.platform == "darwin":
+                    candidates.append(native)
+        except Exception:
+            native = 0
+        candidates.append(requested)
+        if native >= 8000 and native not in candidates:
+            candidates.append(native)
+        for fallback in (48000, 44100, TARGET_STREAM_RATE):
+            if fallback not in candidates:
+                candidates.append(fallback)
+        return candidates
+
     def _ensure_stream(self, rate: int, device: int | None):
         import sounddevice as sd
 
-        if self.stream is not None and self.stream_rate == rate and self.stream_device == device:
+        if self.stream is not None and self.stream_device == device:
             if getattr(self.stream, "active", False):
                 return self.stream
             try:
@@ -68,44 +116,37 @@ class AudioPlayer:
                 self._close_stream()
 
         self._close_stream()
-        try:
-            stream = sd.OutputStream(
-                samplerate=rate,
-                channels=1,
-                dtype="float32",
-                device=device,
-                latency="low",
-            )
-            stream.start()
-            self.stream = stream
-            self.stream_rate = rate
-            self.stream_device = device
-            self.last_error = ""
-            return stream
-        except Exception as exc:
-            # Graceful fallback to default output device rate if custom device/rate failed
-            self.last_error = f"Output open failed ({type(exc).__name__})"
-            if rate != TARGET_STREAM_RATE:
+        # Avoid forcing latency="low" on macOS CoreAudio (AUHAL err -50 / -10851).
+        latency = None if sys.platform == "darwin" else "low"
+        rates = self._candidate_rates(rate, device)
+        devices_to_try = [device] if device is None else [device, None]
+        last_exc: Exception | None = None
+        for dev in devices_to_try:
+            for cand_rate in rates:
                 try:
-                    stream = sd.OutputStream(
-                        samplerate=TARGET_STREAM_RATE,
-                        channels=1,
-                        dtype="float32",
-                        device=device,
-                        latency="low",
-                    )
+                    kwargs = dict(samplerate=cand_rate, channels=1, dtype="float32", device=dev)
+                    if latency is not None:
+                        kwargs["latency"] = latency
+                    stream = sd.OutputStream(**kwargs)
                     stream.start()
                     self.stream = stream
-                    self.stream_rate = TARGET_STREAM_RATE
-                    self.stream_device = device
+                    self.stream_rate = cand_rate
+                    self.stream_device = dev
                     self.last_error = ""
+                    self.stream_opens += 1
+                    log.info("stream_open rate=%d device=%s opens=%d", cand_rate, dev, self.stream_opens)
                     return stream
-                except Exception as exc2:
-                    self.last_error = f"Output unavailable ({type(exc2).__name__})"
-            raise
+                except Exception as exc:
+                    last_exc = exc
+                    log.warning("stream_open_failed rate=%d device=%s err=%s", cand_rate, dev, type(exc).__name__)
+        self.last_error = f"Output unavailable ({type(last_exc).__name__ if last_exc else 'unknown'})"
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError(self.last_error)
 
     def cancel(self) -> None:
         """Immediately invalidate any in-flight playback generation."""
+        self.release()
         self._generation += 1
         self.playing = False
         self.queue_depth = 0
@@ -130,6 +171,21 @@ class AudioPlayer:
         arr = normalize_and_limit(arr, out_rate, volume=volume, target_rms=0.145, peak_limit=0.92, fade_ms=5.0)
         return arr, out_rate
 
+    def prepare_stream_chunk(self, pcm: np.ndarray, src_rate: int, volume: float, dst_rate: int | None = None) -> tuple[np.ndarray, int]:
+        """Prepare a raw streaming PCM sub-chunk without trimming edges or pumping loudness."""
+        arr = np.asarray(pcm, dtype=np.float32)
+        if arr.ndim > 1:
+            arr = arr.mean(axis=1).astype(np.float32)
+        if arr.size == 0:
+            return arr, dst_rate or src_rate
+        out_rate = dst_rate or src_rate
+        if out_rate != src_rate:
+            arr = resample_audio(arr, src_rate, out_rate)
+        if volume <= 0:
+            return np.zeros_like(arr), out_rate
+        arr = np.clip(arr * float(np.clip(volume, 0.0, 1.0)), -0.92, 0.92).astype(np.float32)
+        return arr, out_rate
+
     async def play_stream(
         self,
         pcm_queue: asyncio.Queue,
@@ -144,19 +200,37 @@ class AudioPlayer:
             gen = self._generation + 1
             self._generation = gen
             started = False
+            last_write_end: float | None = None
+            self.last_gap_ms = 0.0
+            self.max_gap_ms = 0.0
             try:
                 while gen == self._generation:
                     self.queue_depth = pcm_queue.qsize()
-                    item = await pcm_queue.get()
+                    if started and pcm_queue.empty():
+                        t_wait = time.monotonic()
+                        item = await pcm_queue.get()
+                        wait_ms = (time.monotonic() - t_wait) * 1000.0
+                        if item is not None:
+                            self.underruns += 1
+                            log.warning(
+                                "playback_underrun gen=%d wait_ms=%.1f", gen, wait_ms
+                            )
+                    else:
+                        item = await pcm_queue.get()
                     self.queue_depth = pcm_queue.qsize()
                     if item is None:
                         break
-                    pcm, src_rate, text = item
+                    if len(item) == 4:
+                        pcm, src_rate, text, is_continuation = item
+                    else:
+                        pcm, src_rate, text = item
+                        is_continuation = False
                     if gen != self._generation or pcm is None or len(pcm) == 0 or volume <= 0:
                         continue
 
                     target_rate = self.stream_rate if self.stream is not None and self.stream_device == device else TARGET_STREAM_RATE
-                    prepared, rate = await asyncio.to_thread(self.prepare_pcm, pcm, src_rate, volume, target_rate)
+                    prep_fn = self.prepare_stream_chunk if is_continuation else self.prepare_pcm
+                    prepared, rate = await asyncio.to_thread(prep_fn, pcm, src_rate, volume, target_rate)
                     if gen != self._generation or len(prepared) == 0:
                         continue
 
@@ -167,18 +241,48 @@ class AudioPlayer:
                         self._close_stream()
                         stream = await asyncio.to_thread(self._ensure_stream, rate, device)
 
+                    if self.stream_rate != rate:
+                        prepared = await asyncio.to_thread(resample_audio, prepared, rate, self.stream_rate)
+                        rate = self.stream_rate
+                        if gen != self._generation or len(prepared) == 0:
+                            continue
+
                     if not started:
                         started = True
                         self.playing = True
+                        log.debug("playback_started gen=%d rate=%d qdepth=%d", gen, rate, pcm_queue.qsize())
                         if on_first_audio:
                             on_first_audio()
 
-                    if on_text and text:
+                    if on_text and text and not is_continuation:
                         on_text(text)
 
-                    # Stream in 40ms frames so cancellation, AEC reference, and sphere meter stay tight
-                    step = max(256, rate // 25)
+                    # Track inter-chunk playback gap (excluding first chunk)
+                    now = time.monotonic()
+                    if last_write_end is not None:
+                        gap_ms = (now - last_write_end) * 1000.0
+                        self.last_gap_ms = round(gap_ms, 1)
+                        if gap_ms > self.max_gap_ms:
+                            self.max_gap_ms = round(gap_ms, 1)
+                        if gap_ms > 200.0:
+                            log.warning("playback_gap gen=%d gap_ms=%.1f qdepth=%d", gen, gap_ms, pcm_queue.qsize())
+                    log.debug(
+                        "chunk_play_start gen=%d dur_ms=%.0f cont=%s qdepth=%d",
+                        gen, len(prepared) * 1000.0 / rate, is_continuation, pcm_queue.qsize(),
+                    )
+
+                    # Stream in 20ms frames so cancellation, AEC reference, and sphere meter stay tight
+                    step = max(256, rate // 50)
                     for i in range(0, len(prepared), step):
+                        if not self._resume.is_set():
+                            t_hold = time.monotonic()
+                            try:
+                                await asyncio.wait_for(self._resume.wait(), timeout=HOLD_TIMEOUT_S)
+                            except TimeoutError:
+                                log.warning("playback_hold_timeout gen=%d held_ms=%.0f", gen, (time.monotonic() - t_hold) * 1000.0)
+                                self.release()
+                            else:
+                                log.debug("playback_resumed gen=%d held_ms=%.0f", gen, (time.monotonic() - t_hold) * 1000.0)
                         if gen != self._generation:
                             break
                         frame = prepared[i : i + step]
@@ -198,11 +302,21 @@ class AudioPlayer:
                             self._close_stream()
                             stream = await asyncio.to_thread(self._ensure_stream, rate, device)
                             await asyncio.to_thread(stream.write, frame)
+                        last_write_end = time.monotonic()
 
-                    # Brief natural inter-phrase gap (55ms of silence) without closing stream
+                    # Brief natural inter-phrase gap (55ms of silence) ONLY between distinct sentences,
+                    # never between continuation sub-chunks of the same streaming sentence.
                     if gen == self._generation and not pcm_queue.empty():
-                        gap = np.zeros(int(rate * 0.055), dtype=np.float32)
-                        await asyncio.to_thread(stream.write, gap)
+                        next_item = pcm_queue._queue[0]
+                        next_is_cont = (
+                            next_item is not None and len(next_item) == 4 and bool(next_item[3])
+                        )
+                        if next_item is not None and not next_is_cont:
+                            gap = np.zeros(int(rate * 0.055), dtype=np.float32)
+                            if self.on_reference:
+                                self.on_reference(gap, rate)
+                            await asyncio.to_thread(stream.write, gap)
+                            last_write_end = time.monotonic()
 
                 # Drain remaining items if cancelled
                 while not pcm_queue.empty():
@@ -211,11 +325,17 @@ class AudioPlayer:
                     except asyncio.QueueEmpty:
                         break
             except asyncio.CancelledError:
+                log.debug("playback_cancelled gen=%d", gen)
                 self._close_stream()
                 raise
             finally:
                 self.playing = False
                 self.queue_depth = 0
+                if started:
+                    log.debug(
+                        "playback_finished gen=%d max_gap_ms=%.1f underruns=%d opens=%d",
+                        gen, self.max_gap_ms, self.underruns, self.stream_opens,
+                    )
                 if started and on_finished:
                     on_finished()
 

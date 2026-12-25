@@ -13,6 +13,7 @@ PREVIEW_SENTENCES = {
     "en": "Good morning, Aryan. All available systems are online. How may I assist you today?",
     "hi": "सुप्रभात आर्यन। सभी सिस्टम ऑनलाइन हैं। आज मैं आपकी क्या सहायता कर सकता हूँ?",
     "mr": "शुभ सकाळ आर्यन. सर्व सिस्टम ऑनलाइन आहेत. आज मी तुम्हाला कशी मदत करू शकतो?",
+    "kn": "ಶುಭೋದಯ ಆರ್ಯನ್. ಎಲ್ಲಾ ಸಿಸ್ಟಮ್‌ಗಳು ಆನ್‌ಲೈನ್‌ನಲ್ಲಿವೆ. ಇಂದು ನಾನು ನಿಮಗೆ ಹೇಗೆ ಸಹಾಯ ಮಾಡಲಿ?",
 }
 
 DEFAULT_PRONUNCIATION_EN = {
@@ -67,6 +68,15 @@ DEFAULT_PRONUNCIATION_HI = {
     "Wardha": "वर्धा",
     "Pune": "पुणे",
     "Hyderabad": "हैदराबाद",
+}
+
+DEFAULT_PRONUNCIATION_KN = {
+    "UniVerse": "ಯುನಿವರ್ಸ್",
+    "Aryan Ashok Bhoge": "ಆರ್ಯನ್ ಅಶೋಕ್ ಭೋಗೆ",
+    "Aryan": "ಆರ್ಯನ್",
+    "Gemini": "ಜೆಮಿನಿ",
+    "Groq": "ಗ್ರಾಕ್",
+    "Raspberry Pi": "ರಾಸ್ಪ್ಬೆರಿ ಪೈ",
 }
 
 _ABBREV_SPELLING = {
@@ -180,6 +190,7 @@ def load_pronunciation_dict(lang: str = "en", custom_path: Path | None = None) -
     base = dict(
         DEFAULT_PRONUNCIATION_MR if lang == "mr"
         else DEFAULT_PRONUNCIATION_HI if lang == "hi"
+        else DEFAULT_PRONUNCIATION_KN if lang == "kn"
         else DEFAULT_PRONUNCIATION_EN
     )
     path = custom_path or (ROOT / "data" / "pronunciation.json")
@@ -232,6 +243,8 @@ def _normalize_summary(lang: str, kind: str) -> str:
         return {"code": " कोड स्क्रीनवर आहे. ", "table": " तक्ता स्क्रीनवर दिला आहे. ", "json": " डेटा स्क्रीनवर दाखवला आहे. "}[kind]
     if lang == "hi":
         return {"code": " कोड स्क्रीन पर है। ", "table": " तालिका स्क्रीन पर दी गई है। ", "json": " डेटा स्क्रीन पर दिखाया गया है। "}[kind]
+    if lang == "kn":
+        return {"code": " ಕೋಡ್ ಪರದೆಯ ಮೇಲಿದೆ. ", "table": " ಕೋಷ್ಟಕವನ್ನು ಪರದೆಯ ಮೇಲೆ ತೋರಿಸಲಾಗಿದೆ. ", "json": " ಡೇಟಾವನ್ನು ಪರದೆಯ ಮೇಲೆ ತೋರಿಸಲಾಗಿದೆ. "}[kind]
     return {"code": " Code is on the display. ", "table": " The table is shown on the display. ", "json": " The data is shown on the display. "}[kind]
 
 
@@ -378,6 +391,11 @@ def spoken(text: str, lang: str = "en") -> str:
         text = _normalize_english(text)
     elif norm_lang in ("mr", "hi"):
         text = _normalize_indic(text, norm_lang)
+    elif norm_lang == "kn":
+        text = re.sub(r"₹\s*(\d[\d,]*(?:\.\d+)?)", r"\1 ರೂಪಾಯಿಗಳು", text)
+        text = re.sub(r"(\d+(?:\.\d+)?)\s*°C", r"\1 ಡಿಗ್ರಿ ಸೆಲ್ಸಿಯಸ್", text)
+        text = re.sub(r"(\d+(?:\.\d+)?)\s*%", r"\1 ಶೇಕಡ", text)
+        text = _apply_dict(text, load_pronunciation_dict("kn"))
     else:
         text = _apply_dict(text, load_pronunciation_dict("en"))
 

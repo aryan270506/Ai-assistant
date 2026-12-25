@@ -1,4 +1,4 @@
 #!/bin/bash
 set -eu
 cd "$(dirname "$0")/.."
-exec .venv/bin/python -m app.main
+exec .venv/bin/python -m scripts.supervise

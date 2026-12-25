@@ -133,3 +133,11 @@ For the last three browser checks use the relevant local services. Press **D** d
 - **No cloud answer** — check keys locally, restart, inspect the provider labels, and verify free account eligibility. A refusal or an interrupted streamed answer is not replayed on another provider.
 - **No results** — verify connectivity, choose a specific topic, and check your SearXNG JSON settings. Private and nonpublic addresses are intentionally rejected.
 - **Missing dependencies** — use the Python 3.12 installer above. The separate optional wake classifier requires its own dependencies. On Pi, check ARM64 wheel compatibility first.
+
+## Mobile status dashboard
+
+With the main app running, start `npm run dev:mobile` in another terminal on macOS. Open the HTTPS address printed by that command on a phone connected to the same Wi-Fi. The one-use eight-digit code is in `backend/data/mobile-pairing-code.txt` on the Mac. It expires ten minutes after startup. The private file is removed on a normal shutdown. Restart the command to issue a new code. Disconnect from the phone to end its session. A session expires after eight hours or when the dashboard stops. Pairing and sessions are in memory.
+
+The dashboard uses a locally generated self-signed certificate, so the phone will display a security warning. Confirm that the address matches the one printed on your Mac before proceeding, and use this only on a trusted Wi-Fi network. The warning means the browser cannot independently verify the Mac's identity. Do not use the pairing code on an untrusted network. The dashboard binds to the Mac's en0 private address and uses port 8443. Wireless client isolation or a firewall may prevent phone access. The address may change after reconnecting to Wi-Fi. The gateway exposes a read-only status view, not the owner-control API. Phone microphone, commands and device control are not yet supported. Stopping the main application makes the status show offline. Stopping the mobile dashboard disconnects the phone.
+
+When the paired mobile dashboard is open, an unlocked owner can say “Open WhatsApp on my mobile.” The phone displays a button for up to one minute. Tap it to ask Android to open WhatsApp. Browser and installed-app behavior varies. This handoff does not grant UniVerse access to contacts, messages or other apps.

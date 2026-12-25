@@ -13,11 +13,12 @@
     "test:browser": "node tests/check-browser.mjs",
     "dev:all": "node scripts/dev.mjs",
     "dev:frontend": "vite --host 127.0.0.1 --strictPort",
-    "dev:backend": "cd backend && .venv/bin/python -m app.main",
+    "dev:backend": "cd backend && .venv/bin/python -m scripts.supervise",
     "test:backend": "cd backend && .venv/bin/python -m pytest -q",
     "test:frontend": "node --experimental-strip-types --test tests/*.test.mjs",
     "test:integrated": "node tests/check-integrated.mjs",
-    "check:health": "cd backend && .venv/bin/python -m scripts.smoke"
+    "check:health": "cd backend && .venv/bin/python -m scripts.smoke",
+    "dev:mobile": "bash scripts/mobile.sh"
   },
   "dependencies": {
     "@react-three/drei": "^10.7.0",

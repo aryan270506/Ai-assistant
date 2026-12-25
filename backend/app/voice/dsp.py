@@ -238,11 +238,14 @@ class AcousticEchoCanceller:
         self.last_corr = 0.0
         self.estimated_delay_ms = 0.0
         self._corr_history: deque[float] = deque(maxlen=8)
+        self.reference_timeout_s = 1.2
 
     def feed_reference(self, frame: np.ndarray, src_rate: int) -> None:
         resampled = resample_audio(frame, src_rate, self.rate)
         if resampled.size == 0:
             return
+        if time.monotonic() - self.last_played > self.reference_timeout_s:
+            self.clear_reference()
         if self.reference.size == 0:
             self.reference = resampled[-self.max_ref:].copy()
         else:
@@ -252,21 +255,22 @@ class AcousticEchoCanceller:
 
     def clear_reference(self) -> None:
         self.reference = np.zeros(0, dtype=np.float32)
+        self.weights.fill(0)
         self.echo_active = False
         self.double_talk = False
         self.last_corr = 0.0
 
-    def is_playing_recent(self, window_s: float = 0.65) -> bool:
+    def is_playing_recent(self, window_s: float = 0.85) -> bool:
         return (time.monotonic() - self.last_played) <= window_s and self.reference.size >= self.block_size
 
-    def _estimate_delay(self, mic: np.ndarray) -> tuple[int, float]:
-        ref = self.reference
+    def _estimate_delay(self, mic: np.ndarray, search_start: int = 0, search_end: int | None = None) -> tuple[int, float]:
+        ref = self.reference if search_end is None else self.reference[search_start:search_end]
         n = mic.size
         if ref.size < n:
-            return 0, 0.0
+            return search_start, 0.0
         mic_energy = float(np.dot(mic, mic))
         if mic_energy < 1e-7:
-            return 0, 0.0
+            return search_start, 0.0
         # Fast normalized cross-correlation across reference buffer
         csum = np.cumsum(np.r_[0.0, ref.astype(np.float64) ** 2])
         win_e = csum[n:] - csum[:-n]
@@ -274,7 +278,45 @@ class AcousticEchoCanceller:
         corr = np.abs(np.correlate(ref, mic, mode="valid")) / denom
         idx = int(np.argmax(corr))
         peak = float(corr[idx])
-        return idx, peak
+        return search_start + idx, peak
+
+    def _cancel_reverb_residual(self, mic: np.ndarray, idx0: int, max_taps: int = 4) -> tuple[np.ndarray, float, int]:
+        """Cancel direct path plus sparse early room reflections if correlated with reference."""
+        n = mic.size
+        ref = self.reference
+        residual = mic.astype(np.float32).copy()
+        mic_rms = float(np.sqrt(np.mean(residual ** 2)))
+        if mic_rms < 1e-6:
+            return residual, 0.0, 0
+
+        # Window covering early causal room reflections around the direct path (up to ~100ms earlier)
+        win_lo = max(0, idx0 - int(0.10 * self.rate))
+        win_hi = min(ref.size, idx0 + n + int(0.02 * self.rate))
+        used_lags = [idx0]
+        taps_used = 1
+
+        def _subtract(sig: np.ndarray, lag: int) -> np.ndarray:
+            seg = ref[lag : lag + n]
+            seg_e = float(np.dot(seg, seg))
+            if seg_e < 1e-7:
+                return sig
+            gain = float(np.dot(sig, seg)) / seg_e
+            return sig - gain * seg
+
+        residual = _subtract(residual, idx0)
+        for _ in range(max_taps - 1):
+            cur_rms = float(np.sqrt(np.mean(residual ** 2)))
+            if cur_rms <= max(0.003, mic_rms * 0.20):
+                break
+            lag, c = self._estimate_delay(residual, win_lo, win_hi)
+            # Threshold 0.38 keeps uncorrelated near-end noise/speech untouched
+            if c < 0.38 or any(abs(lag - prev) < 12 for prev in used_lags):
+                break
+            used_lags.append(lag)
+            residual = _subtract(residual, lag)
+            taps_used += 1
+
+        return residual, float(np.sqrt(np.mean(residual ** 2))), taps_used
 
     def process(self, mic_frame: np.ndarray, enabled: bool = True) -> tuple[np.ndarray, bool]:
         """Process a mic frame; returns (echo_cancelled_frame, is_pure_echo)."""
@@ -301,8 +343,28 @@ class AcousticEchoCanceller:
         ref_rms = float(np.sqrt(np.mean(ref_aligned ** 2)))
         mic_rms = float(np.sqrt(np.mean(mic ** 2)))
 
-        # Geigel-style double-talk detection: mic substantially stronger than expected echo
-        self.double_talk = mic_rms > max(0.03, ref_rms * 1.45) and corr < 0.72
+        # Estimate energy orthogonal to the aligned speaker signal.
+        residual = mic_rms * np.sqrt(max(0.0, 1.0 - corr * corr))
+        direct_dt = bool(residual > max(0.003, mic_rms * 0.24) and corr < 0.97)
+        if direct_dt:
+            # Distinguish uncorrelated near-end speech from multi-path room reverb echo.
+            reverb_res, reverb_rms, taps = self._cancel_reverb_residual(mic, idx, max_taps=4)
+            if taps > 1 and reverb_rms <= max(0.004, mic_rms * 0.28):
+                # Residual was explained by room reflections of our own speaker output.
+                self.double_talk = False
+                self.echo_active = True
+                return np.clip(reverb_res * 0.15, -1.0, 1.0), True
+            if taps > 1:
+                # Partial room echo + genuine near-end speech (keep near-end intact!)
+                self.double_talk = True
+                self.echo_active = True
+                return np.clip(reverb_res, -1.0, 1.0), False
+            # Single-tap direct subtraction preserves quieter near-end double-talk.
+            gain = float(np.dot(mic, ref_aligned)) / max(1e-7, ref_rms ** 2 * mic.size)
+            self.double_talk = True
+            self.echo_active = True
+            return np.clip(mic - gain * ref_aligned, -1.0, 1.0), False
+        self.double_talk = False
         self.echo_active = True
 
         # Align a padded window for NLMS filtering

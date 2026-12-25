@@ -2,6 +2,7 @@ import asyncio
 import base64
 from contextlib import asynccontextmanager
 import io
+import logging
 import re
 import secrets
 import time
@@ -22,7 +23,7 @@ ORIGINS = {f"http://{host}:{port}" for host in ("127.0.0.1", "localhost") for po
 class Event(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
     type: Literal[
-        "ping", "sync", "unlock", "lock", "configure", "cancel", "command", "delete",
+        "ping", "ui.ready", "sync", "unlock", "lock", "configure", "cancel", "command", "delete",
         "camera.open", "camera.close", "camera.analyze", "dismiss",
         "voice.preview", "voice.compare", "mic.calibrate",
         "speaker.enroll", "speaker.test", "speaker.delete",
@@ -47,10 +48,18 @@ def validate_frame(data):
 
 
 def create_app(cfg, sound=True):
+    voice_log = logging.getLogger("universe.voice")
+    if not voice_log.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s [%(name)s] %(levelname)s: %(message)s", "%H:%M:%S"))
+        voice_log.addHandler(handler)
+        voice_log.setLevel(logging.INFO)
+        voice_log.propagate = False
     engine = Engine(cfg, sound)
     lockout = []
     owner = None
     camera = None
+    displays = set()
 
     @asynccontextmanager
     async def lifespan(app):
@@ -70,6 +79,9 @@ def create_app(cfg, sound=True):
         return {
             "service": "UniVerse",
             "ready": engine.loaded,
+            "sttLoaded": engine.recognition.model is not None,
+            "displayReady": bool(displays),
+            "voiceReady": bool(engine.speech.voices),
             "state": engine.state,
             "microphone": engine.mic_live,
             "profile": cfg.device_profile,
@@ -96,6 +108,8 @@ def create_app(cfg, sound=True):
         async def sender():
             while True:
                 event = await queue.get()
+                if event["type"].startswith("agent.") and (not engine.verified or owner is not ws):
+                    continue
                 if engine.verified and owner is not ws:
                     await ws.close(code=1008)
                     return
@@ -104,6 +118,9 @@ def create_app(cfg, sound=True):
         async def handle(msg):
             nonlocal owner, camera
             kind = msg.type
+            if kind == "ui.ready":
+                displays.add(ws)
+                return
             if kind == "ping":
                 await queue.put(engine.event("pong"))
                 return
@@ -170,51 +187,50 @@ def create_app(cfg, sound=True):
                 engine.recognition.calibrate_noise()
                 await queue.put(engine.event("assistant.error", message="Recalibrating ambient noise floor for 3 seconds…"))
             elif kind == "speaker.enroll":
-                engine.spawn(engine.enroll_owner_step())
+                engine.spawn(engine.sample_voice(enroll=True))
             elif kind == "speaker.test":
-                engine.spawn(engine.test_owner_voice())
+                engine.spawn(engine.sample_voice(enroll=False))
             elif kind == "speaker.delete" and msg.confirm:
                 engine.recognition.speaker.delete_owner()
                 engine._enroll_samples.clear()
                 await sync()
             elif kind == "agent.status":
-                await queue.put(engine.event("agent.status", **engine.agent.status()))
-            elif kind == "agent.inspect":
-                info = await asyncio.to_thread(engine.agent.inspect_repo)
-                await queue.put(engine.event("agent.inspected", **info))
-            elif kind == "agent.propose" and msg.text.strip():
-                async def _propose():
-                    try:
-                        include_mig = bool(msg.patch.get("migration", False))
-                        prop = await engine.agent.propose(msg.text.strip(), engine.providers, include_migration=include_mig)
-                        if prop["status"] == "draft" and prop.get("files"):
-                            prop = await asyncio.to_thread(engine.agent.stage_and_verify, prop["id"])
-                        engine.send("agent.status", **engine.agent.status())
-                        engine.send("agent.updated", proposal=prop)
-                    except Exception as exc:
-                        engine.send("assistant.error", message=f"Code proposal failed: {exc}")
-                engine.spawn(_propose())
-            elif kind == "agent.verify" and msg.text.strip():
-                async def _verify():
-                    try:
-                        prop = await asyncio.to_thread(engine.agent.stage_and_verify, msg.text.strip())
-                        engine.send("agent.status", **engine.agent.status())
-                        engine.send("agent.updated", proposal=prop)
-                    except Exception as exc:
-                        engine.send("assistant.error", message=f"Verification failed: {exc}")
-                engine.spawn(_verify())
-            elif kind == "agent.apply" and msg.confirm and msg.text.strip():
-                prop = await asyncio.to_thread(engine.agent.approve_and_apply, msg.text.strip(), engine.verified)
-                engine.send("agent.status", **engine.agent.status())
-                engine.send("agent.updated", proposal=prop)
-            elif kind == "agent.reject" and msg.text.strip():
-                prop = engine.agent.reject(msg.text.strip())
-                engine.send("agent.status", **engine.agent.status())
-                engine.send("agent.updated", proposal=prop)
-            elif kind == "agent.rollback" and msg.confirm and msg.text.strip():
-                rb = await asyncio.to_thread(engine.agent.rollback, msg.text.strip(), engine.verified)
-                engine.send("agent.status", **engine.agent.status())
-                engine.send("agent.updated", rollback=rb)
+                await queue.put(engine.event("agent.status", **engine.code_jobs.view()))
+            elif kind in ("agent.inspect", "agent.propose", "agent.verify"):
+                operation = kind.split(".")[1]
+                if operation != "inspect" and not msg.text.strip():
+                    raise ValueError()
+                jobs = engine.code_jobs
+                if jobs.running:
+                    raise ValueError()
+                reply = jobs.request(operation, msg.text.strip(), msg.patch.get("migration") is True)
+                if not jobs.running:
+                    jobs.report(reply)
+            elif kind in ("agent.apply", "agent.reject", "agent.rollback") and msg.text.strip():
+                jobs = engine.code_jobs
+                if jobs.running:
+                    raise ValueError()
+                jobs.mutating = True
+                try:
+                    if kind == "agent.reject":
+                        await asyncio.to_thread(engine.agent.reject, msg.text.strip())
+                        message = "Proposal rejected."
+                    else:
+                        if not msg.confirm:
+                            raise ValueError()
+                        if not engine.agent.supervised:
+                            raise ValueError("Start with the update supervisor.")
+                        if kind == "agent.apply":
+                            await asyncio.to_thread(engine.agent.approve_and_apply, msg.text.strip(),
+                                                    engine.verified, engine.mic_live)
+                        else:
+                            await asyncio.to_thread(engine.agent.rollback, msg.text.strip(), engine.verified)
+                        message = "Update written. Checking service health…" if kind == "agent.apply" else "Backup restored."
+                except (RuntimeError, PermissionError, ValueError, OSError):
+                    message = "Update declined. Check verification, backup and source changes."
+                finally:
+                    jobs.mutating = False
+                jobs.report(message)
             elif kind == "delete" and msg.confirm and msg.text in ("all", "last", "history", "memories"):
                 engine.sleep()
                 await engine.db.forget(msg.text)
@@ -261,6 +277,7 @@ def create_app(cfg, sound=True):
         except (WebSocketDisconnect, TimeoutError, RuntimeError):
             pass
         finally:
+            displays.discard(ws)
             engine.clients.discard(queue)
             send_task.cancel()
             if camera is ws:

@@ -239,14 +239,13 @@ class SpeakerVerifier:
         if target is None:
             self.last_score = 0.0
             self.last_status = "unregistered" if mode == "owner" else "calibrating"
-            # Do not lock out the user if no profile exists yet
-            return True, 0.0, self.last_status
+            return mode == "active", 0.0, self.last_status
 
         emb = self.embed(samples)
         if emb is None:
             self.last_score = 0.0
             self.last_status = "short_or_unavailable"
-            return True, 0.0, self.last_status
+            return False, 0.0, self.last_status
 
         score = round(self.cosine(target, emb), 3)
         accepted = score >= thresh

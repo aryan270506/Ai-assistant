@@ -9,13 +9,16 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from app.agent.conversation import CodeJobs, COLORS, intent as coding_intent
 from app.agent.self_improve import CodeManagementAgent
 from app.config import LANGS, Preferences
 from app.core.database import Database
 from app.core.identity import identity, instructions, language
+from app.integrations.status import describe_status
 from app.hardware.devices import SensorBridge, devices, resources
 from app.providers.manager import Providers, Refused, Unavailable
 from app.tools.commands import calculate, command, protected, sensitive
+from app.hardware.action_registry import DeviceStatusRequest, OpenWebsiteRequest, OpenApplicationRequest, execute as execute_device_action, open_website, open_application
 from app.tools.research import Research, needs_research
 from app.voice.normalizer import PREVIEW_SENTENCES, split_sentences
 from app.voice.recognition import Recognition
@@ -32,7 +35,7 @@ class Engine:
         self.db = Database(cfg)
         self.providers = Providers(cfg)
         self.recognition = Recognition(cfg)
-        self.speech = Speech(self.recognition)
+        self.speech = Speech(self.recognition, cfg=cfg)
         self.research = Research(cfg)
         self.sensors = SensorBridge()
         self.clients = set()
@@ -53,6 +56,8 @@ class Engine:
         self.first_ms = None
         self._enroll_samples = []
         self.agent = CodeManagementAgent(data_dir=cfg.data_dir)
+        self.code_jobs = CodeJobs(self)
+        self._inflight = None
         self._queued_phrases = []
         self._spoken_lang = cfg.default_language
 
@@ -112,6 +117,7 @@ class Engine:
         for task in list(self.jobs):
             task.cancel()
         await asyncio.gather(*self.jobs, return_exceptions=True)
+        await self.speech.aclose()
         await self.providers.close()
         await asyncio.to_thread(self.sensors.close)
         await self.db.close()
@@ -139,12 +145,16 @@ class Engine:
             **self.recognition.diagnostics(),
             "ttsVoice": self.speech.selected or "none",
             "ttsByLang": self.speech.selected_by_lang,
+            "elevenlabs": self.speech.elevenlabs_status(),
             "ttsMs": self.speech.tts_ms,
             "firstAudioMs": self.speech.latency,
             "firstTokenMs": self.first_ms,
             "wakeMs": self.recognition.wake_ms,
             "audioQueue": self.speech.player.queue_depth,
             "underruns": self.speech.player.underruns,
+            "lastGapMs": self.speech.player.last_gap_ms,
+            "maxGapMs": self.speech.player.max_gap_ms,
+            "streamOpens": self.speech.player.stream_opens,
             "cpu": self.hardware.get("cpu"),
             "ram": self.hardware.get("ram"),
             "profile": self.cfg.device_profile,
@@ -166,9 +176,10 @@ class Engine:
             voiceCatalog=self.speech.catalog(),
             speedPresets=SPEED_PRESETS,
             selectedVoices=self.speech.selected_by_lang,
+            elevenlabs=self.speech.elevenlabs_status(),
             speaker=self.recognition.speaker.status(),
             duplex=self.recognition.duplex.status(),
-            agent=self.agent.status(),
+            agent=self.code_jobs.view() if self.verified else None,
             deviceProfile=self.cfg.device_profile,
             sttModel=self.recognition.model_name or self.cfg.resolved_whisper_path().name,
             languages=LANGS,
@@ -214,6 +225,7 @@ class Engine:
 
     def set_state(self, state):
         self.state = state
+        self.recognition.duplex.turn_state = state
         self.send("assistant.state", state=state)
 
     def awake(self):
@@ -244,7 +256,10 @@ class Engine:
         self.language_override = None
         self.recognition.speaker.clear_active()
         self.recognition.duplex.clear_session()
+        self.code_jobs.color_until = self.code_jobs.feature_until = 0
+        self._inflight = None
         self._queued_phrases.clear()
+        self._enroll_samples.clear()
         self.send("session.cleared")
 
     def sleep(self):
@@ -265,6 +280,8 @@ class Engine:
                 remaining = self._queued_phrases[idx + 1 :]
             else:
                 remaining = list(self._queued_phrases)
+        if last_spoken and self.speech.player.playing:
+            remaining.insert(0, last_spoken)
         self.recognition.duplex.save_paused(remaining, self._spoken_lang)
         self.interrupt()
         self.recognition.duplex.turn_state = "paused_reply" if remaining else "listening"
@@ -272,6 +289,11 @@ class Engine:
     def interrupt(self):
         self.speech.player.cancel()
         if self.busy:
+            if self._inflight and not sensitive(self.answer):
+                self.history.extend([{"role": "user", "content": self._inflight},
+                                     {"role": "assistant", "content": self.answer[:1600] + " [interrupted]"}])
+                self.history = self.history[-12:]
+            self._inflight = None
             self.current.cancel()
             self.current = None
             self.send("speech.interrupted")
@@ -301,23 +323,36 @@ class Engine:
         self.send("response.complete", text=sample, language=lang, firstMs=0)
         self.current = self.spawn(_run())
 
+    async def sample_voice(self, enroll):
+        self.interrupt()
+        self.ready()
+        try:
+            await (self.enroll_owner_step() if enroll else self.test_owner_voice())
+        except Exception:
+            self.send("speaker.status", **self.recognition.speaker.status(), capturing=False,
+                      samplesCollected=len(self._enroll_samples), target=5)
+            self.send("assistant.error", message="No usable voice sample. Check your microphone and try again.")
+
     async def enroll_owner_step(self):
         """Record one ~3s sample in memory and extract its speaker embedding (raw audio discarded)."""
         if not self.mic_live:
             raise ValueError("Enable the microphone first to register your voice.")
         self.send("speaker.status", **self.recognition.speaker.status(), capturing=True)
         wav = await self.recognition.capture_sample(seconds=3.0)
-        if len(wav) < 4800:
+        if len(wav) < 4800 or max(abs(wav.min()), abs(wav.max())) < 0.01:
             raise ValueError("Captured sample was too short. Please try again.")
         emb = await asyncio.to_thread(self.recognition.speaker.embed, wav)
         if emb is None:
             raise ValueError("Speaker verification model is unavailable.")
+        if not self.verified:
+            raise PermissionError("Unlock owner controls again before enrollment.")
         self._enroll_samples.append(emb)
         count = len(self._enroll_samples)
         if count >= 5:
-            meta = self.recognition.speaker.enroll_embeddings(self._enroll_samples, ["en", "hi", "mr"])
+            self.recognition.speaker.enroll_embeddings(self._enroll_samples, ["en", "hi", "mr"])
             self._enroll_samples.clear()
-            self.send("speaker.status", **self.recognition.speaker.status(), capturing=False, completed=True, meta=meta)
+            self.send("speaker.status", **self.recognition.speaker.status(), capturing=False, completed=True)
+            self.send("assistant.ready", **self.snapshot())
         else:
             self.send("speaker.status", **self.recognition.speaker.status(), capturing=False, samplesCollected=count, target=5)
 
@@ -363,7 +398,7 @@ class Engine:
             or new.research and not self.cfg.enable_web_search
         ):
             raise ValueError("Disabled in backend")
-        for key in ("voice", "voice_en", "voice_hi", "voice_mr"):
+        for key in ("voice", "voice_en", "voice_hi", "voice_mr", "voice_kn"):
             val = getattr(new, key)
             if val != "auto" and val not in self.speech.voices:
                 raise ValueError(f"Unknown voice: {val}")
@@ -426,7 +461,7 @@ class Engine:
         if re.fullmatch(r"(go to sleep|stop listening|goodbye|that's all|that’s all|bye)[!?.]*", text, re.I):
             self.sleep()
             return
-        if re.fullmatch(r"(stop|stop speaking|cancel|quiet|थांब|रुको)[!?.।]*", text, re.I):
+        if re.fullmatch(r"(stop|stop speaking|cancel|quiet|थांब|रुको|ನಿಲ್ಲಿಸು|ನಿಲ್ಲಿಸಿ)[!?.।]*", text, re.I):
             self.ready()
             return
         self.request, self.started = uid(), time.monotonic()
@@ -443,6 +478,19 @@ class Engine:
             yield "Yes, Sir?" if owner else "Yes?"
             return
         if not image:
+            operation = coding_intent(text)
+            if owner and self.code_jobs.color_until > time.monotonic():
+                self.code_jobs.color_until = 0
+                color = re.sub(r"^(?:make it |use |i want )", "", q).removesuffix(" please")
+                if color in COLORS or re.fullmatch(r"#[a-f0-9]{6}", color):
+                    operation, text = "propose", "Change your sphere colour to " + color
+            if owner and self.code_jobs.feature_until > time.monotonic():
+                self.code_jobs.feature_until = 0
+                if not operation and not re.fullmatch(r"(never mind|nevermind|cancel|forget it)", q):
+                    operation, text = "propose", "Create a new feature that does the following: " + text
+            if operation:
+                yield self.code_jobs.request(operation, text)
+                return
             intent, _ = self.recognition.duplex.classify(text, assistant_speaking=False)
             if intent == "resume_continue":
                 paused, plang = self.recognition.duplex.pop_paused()
@@ -450,6 +498,13 @@ class Engine:
                     self.language_override = plang
                     for phrase in paused:
                         yield phrase + " "
+                    return
+                if self.history and self.history[-1]["content"].endswith("[interrupted]"):
+                    async for part in self.providers.stream([
+                        {"role": "system", "content": instructions(self.cfg, lang, owner)},
+                        *self.history, {"role": "user", "content": "Continue from the interruption. Do not repeat or execute actions."}
+                    ]):
+                        yield part
                     return
                 yield "There is nothing paused right now." if lang == "en" else {"mr": "सध्या काहीही थांबवलेले नाही.", "hi": "अभी कुछ भी रोका नहीं गया है।"}.get(lang, "Nothing is paused.")
                 return
@@ -504,6 +559,7 @@ class Engine:
                 yield {
                     "mr": "नक्कीच सर. मी आता तुमच्याशी मराठीत बोलेन." if owner else "नक्कीच. मी आता मराठीत बोलेन.",
                     "hi": "बिल्कुल सर। अब मैं हिन्दी में बात करूँगा।" if owner else "अब मैं हिन्दी में बात करूँगा।",
+                    "kn": "ಖಂಡಿತ ಸರ್. ನಾನು ಈಗ ಕನ್ನಡದಲ್ಲಿ ಮಾತನಾಡುತ್ತೇನೆ." if owner else "ಖಂಡಿತ. ನಾನು ಈಗ ಕನ್ನಡದಲ್ಲಿ ಮಾತನಾಡುತ್ತೇನೆ.",
                 }.get(lang, f"I'll continue in {LANGS[lang]}.")
                 return
             if re.search(r"मराठीत बोल|मराठीत समजावून|marathi madhe|मराठीत सांग", q):
@@ -583,9 +639,23 @@ class Engine:
         if image:
             body = [{"type": "text", "text": text}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + image}}]
         messages.append({"role": "user", "content": body})
+        async def code_request(operation: str):
+            # The model chooses an operation, never the goal, filenames or approval.
+            if operation not in ("inspect", "propose", "status", "restore"):
+                raise ValueError()
+            return self.code_jobs.request(operation, text)
+
+        async def local_status(device_id: str):
+            result = await execute_device_action(DeviceStatusRequest(action='get_device_status', device_id=device_id), owner_verified=self.verified)
+            return describe_status(result["status"])
+        async def local_website(device_id: str, site: str):
+            return await open_website(OpenWebsiteRequest(action='open_website', device_id=device_id, site=site), owner_verified=self.verified)
+        async def local_application(device_id: str, application: str):
+            return await open_application(OpenApplicationRequest(action='open_application', device_id=device_id, application=application), owner_verified=self.verified)
         try:
             async for piece in self.providers.stream(
-                messages, image=bool(image), calculator=None if research or image else calculate
+                messages, image=bool(image), calculator=None if research or image else calculate,
+                **({'code_request': code_request, 'device_status': local_status, 'open_website': local_website, 'open_application': local_application} if owner and not research and not image else {})
             ):
                 yield piece
         except Refused:
@@ -609,6 +679,7 @@ class Engine:
             self.language_override or prefs.language,
             detected if prefs.detect and not self.language_override else None,
         )
+        self._inflight = text if text and not image and not notice and not sensitive(text) and not protected(text.lower()) else None
         self.set_state("thinking")
         queue = asyncio.Queue(8)
         player = None
@@ -656,6 +727,7 @@ class Engine:
             final_phrases, _ = split_sentences(pending, flush=True)
             for phrase in final_phrases:
                 await enqueue_phrase(phrase)
+            self._inflight = None
             self.send("response.complete", text=self.answer, language=lang, firstMs=self.first_ms)
             if self.answer and not notice:
                 self.recognition.duplex.last_answer = self.answer[:2500]
@@ -685,6 +757,7 @@ class Engine:
                 player.cancel()
                 await asyncio.gather(player, return_exceptions=True)
             if self.current is asyncio.current_task():
+                self._inflight = None
                 if self.deadline and not notice:
                     self.extend()
                 self.ready()

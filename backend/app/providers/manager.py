@@ -1,5 +1,6 @@
 """Shared, cancellable SSE transport with persistent HTTP connection pooling."""
 import asyncio
+import inspect
 import json
 import time
 
@@ -68,7 +69,7 @@ class Providers:
             for name, state in self.health.items()
         }
 
-    async def stream(self, messages, *, image=False, calculator=None):
+    async def stream(self, messages, *, image=False, calculator=None, device_status=None, open_website=None, open_application=None, code_request=None):
         cfg = self.cfg
         names = ["gemini"] if image else dict.fromkeys([cfg.primary_ai_provider, cfg.fallback_ai_provider])
         for name in names:
@@ -83,6 +84,24 @@ class Providers:
             )
             if calculator:
                 body["tools"] = [CALCULATE]
+            if code_request:
+                body.setdefault("tools", []).append({"type": "function", "function": {
+                    "name": "code_request",
+                    "description": "Only when the current user asks to inspect or change UniVerse itself, "
+                                   "prepare a programming proposal, review its status or request rollback review. "
+                                   "Never deploy. Do not use for generic programming questions.",
+                    "parameters": {"type": "object", "properties": {
+                        "operation": {"type": "string", "enum": ["inspect", "propose", "restore", "status"]}
+                    }, "required": ["operation"], "additionalProperties": False}
+                }})
+            if device_status:
+                body.setdefault("tools", []).append({"type": "function", "function": {
+                    "name": "get_device_status", "description": "Get the current status of the local controller. No remote devices are paired.",
+                    "parameters": {"type": "object", "properties": {"device_id": {"type": "string", "enum": ["controller"]}}, "required": ["device_id"], "additionalProperties": False}}})
+            if open_website:
+                body.setdefault('tools', []).append({'type': 'function', 'function': {'name': 'open_website', 'description': 'Open a supported website on this local device only when the user explicitly requests it. Do not use for other devices.', 'parameters': {'type': 'object', 'properties': {'device_id': {'type': 'string', 'enum': ['controller']}, 'site': {'type': 'string', 'enum': ['youtube', 'youtube_music', 'spotify']}}, 'required': ['device_id', 'site'], 'additionalProperties': False}}})
+            if open_application:
+                body.setdefault('tools', []).append({'type': 'function', 'function': {'name': 'open_application', 'description': 'Open WhatsApp on this Mac only when explicitly requested. Never claim it opened before the tool returns.', 'parameters': {'type': 'object', 'properties': {'device_id': {'type': 'string', 'enum': ['controller']}, 'application': {'type': 'string', 'enum': ['whatsapp']}}, 'required': ['device_id', 'application'], 'additionalProperties': False}}})
             if name == "groq" and body["model"].startswith("openai/gpt-oss"):
                 body.update(reasoning_effort="low", reasoning_format="hidden")
             emitted = False
@@ -93,13 +112,18 @@ class Providers:
                         async for part in self._send(name, body):
                             if isinstance(part, dict):
                                 emitted = True
-                                if not calculator or part.get("name") != "calculate":
+                                function = {'calculate': calculator, 'code_request': code_request, 'get_device_status': device_status, 'open_website': open_website, 'open_application': open_application}.get(part.get('name'))
+                                if not function:
                                     raise Refused()
                                 try:
                                     args = json.loads(part["arguments"])
-                                    answer = calculator(**args)
-                                except (TypeError, ValueError, ArithmeticError, SyntaxError):
-                                    answer = "I couldn't evaluate that calculation."
+                                    if not isinstance(args, dict):
+                                        raise ValueError()
+                                    answer = function(**args)
+                                    if inspect.isawaitable(answer):
+                                        answer = await answer
+                                except (TypeError, ValueError, ArithmeticError, SyntaxError, PermissionError, RuntimeError, OSError):
+                                    answer = "I couldn't complete that request."
                                 self.health[name], self.retry_at[name] = "online", 0
                                 yield str(answer)
                                 return

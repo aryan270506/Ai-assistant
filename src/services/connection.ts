@@ -52,6 +52,7 @@ export interface AgentHistoryEntry {
   status: string; appliedAt: number; rolledBackAt: number | null
 }
 export interface AgentStatus {
+  running?:boolean; message?:string; review?:string; supervised?:boolean
   proposals: AgentProposal[]; history: AgentHistoryEntry[]; isolationMode: string
 }
 export interface AgentRepoInfo {
@@ -160,7 +161,7 @@ function receive(msg: { type:string; seq:number; requestId:string; payload:Recor
     case 'camera.requested': set({cameraPrompt:String(p.prompt)}); break
     case 'confirmation.required': set({deletion:String(p.action)}); break
     case 'assistant.error': set({problem:String(p.message)}); break
-    case 'session.cleared': set({response:'',transcript:'',sources:[],cameraPrompt:'',deletion:'',notice:''}); break
+    case 'session.cleared': set({agentRepo:undefined,agentStatus:undefined,response:'',transcript:'',sources:[],cameraPrompt:'',deletion:'',notice:''}); break
     case 'timer.updated':
       if (Array.isArray(p.tasks)) set({timer:(p.tasks.find(t=>t.kind==='timers')?.due||0)*1000})
       break

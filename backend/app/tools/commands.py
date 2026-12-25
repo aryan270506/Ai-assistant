@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from app.hardware.devices import connected, resources, system_volume
+from app.hardware.action_registry import DeviceStatusRequest, OpenWebsiteRequest, OpenApplicationRequest, execute as execute_device_action, open_website, open_application, request_phone_whatsapp
 
 OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
        ast.Div: operator.truediv, ast.Mod: operator.mod, ast.Pow: operator.pow}
@@ -162,6 +163,26 @@ async def weather(city):
 async def command(engine, text, verified):
     q = text.lower().strip(" .?!।")
     now = datetime.now(ZoneInfo(engine.cfg.default_timezone))
+    if re.fullmatch(r'(?:please )?(?:open|launch|start) whatsapp on (?:my |the )?(?:phone|mobile|android)(?: please)?', q):
+        if not verified:
+            return 'Unlock owner access in Settings before sending a request to your phone.'
+        return await request_phone_whatsapp(owner_verified=engine.verified)
+    if re.fullmatch(r'(?:please )?(?:open|launch|start) whatsapp(?: on (?:this device|this computer|my macbook|my mac))?(?: please)?', q):
+        if not verified:
+            return 'Unlock owner access in Settings before opening WhatsApp.'
+        return await open_application(OpenApplicationRequest(action='open_application', device_id='controller', application='whatsapp'), owner_verified=engine.verified)
+    match = re.fullmatch(r'(?:please )?open (youtube|youtube music|spotify)(?: on (?:this device|this computer|my macbook))?(?: please)?', q)
+    if match:
+        if not verified:
+            return 'Unlock owner access in Settings before opening a website.'
+        return await open_website(OpenWebsiteRequest(action='open_website', device_id='controller', site=match[1].replace(' ', '_')), owner_verified=engine.verified)
+    if re.search(r'\b(?:connected devices|devices are connected|battery (?:percentage |status )?of all (?:my )?devices)\b', q):
+        if not verified:
+            return 'Unlock owner access in Settings to view device status.'
+        result = await execute_device_action(DeviceStatusRequest(action='get_device_status', device_id='controller'), owner_verified=verified)
+        battery = result['status']['battery']
+        value = f'{battery} percent' if battery is not None else 'unavailable'
+        return f'The local controller is online. Its battery is {value}. Remote device pairing is not available yet.'
     if protected(q) and not verified:
         return "Unlock owner access in Settings, then repeat that request."
     if sensitive(text):

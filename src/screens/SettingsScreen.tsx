@@ -66,6 +66,9 @@ function Controls() {
   return <>
     {problem && <p role="alert" className="text-amber-200">{problem}</p>}
     {info.micError && <p className="text-amber-200">{info.micError}</p>}
+    {prefs.mic && prefs.speaker_mode==='owner' && !spk?.enrolled && (
+      <p role="alert" className="text-amber-200">Owner only is on. Register five voice samples under Speaker recognition to start voice commands.</p>
+    )}
     {info.verified ? <>
       <div className="setting">Owner controls<button className="primary" onClick={()=>send('lock')}>Lock</button></div>
 
@@ -148,10 +151,10 @@ function Controls() {
         {spk?.testStatus ? ` Last test: ${spk.testStatus} (${(spk.testScore ?? 0).toFixed(2)}).` : ''}
       </p>
       <div className="flex flex-wrap gap-2 my-2">
-        <button className="primary" disabled={!spk?.available} onClick={()=>send('speaker.enroll')}>
+        <button className="primary" disabled={!spk?.available || spk.capturing || !info.micLive} onClick={()=>send('speaker.enroll')}>
           {spk?.enrolled ? 'Re-register sample' : 'Register my voice'}
         </button>
-        <button className="primary" disabled={!spk?.enrolled} onClick={()=>send('speaker.test')}>Verify my voice</button>
+        <button className="primary" disabled={!spk?.enrolled || spk.capturing || !info.micLive} onClick={()=>send('speaker.test')}>Verify my voice</button>
         {spk?.enrolled && <button className="primary" onClick={()=>send('speaker.delete',{confirm:true})}>Delete profile</button>}
       </div>
       <p className="hint">Note: speaker recognition reduces background interruptions and is not cryptographic authentication.</p>
@@ -163,14 +166,16 @@ function Controls() {
       {toggle('allow_natural_interrupt','Allow natural interruption (otherwise require stop command)')}
       {toggle('diagnostics','Developer audio diagnostics (press D)')}
 
-      <h3>Autonomous code agent</h3>
+      <h3>Code updates</h3>
       <p className="hint">
-        Inspects repository source safely (blocks credentials, .env, data & models), stages edits in an isolated{' '}
-        {agentStatus?.isolationMode === 'git_worktree' ? 'Git worktree' : 'copy sandbox'}, runs tests/lint/security checks,
-        and requires your explicit approval before applying with automatic SHA-256 backup & rollback.
+        Try saying “Change your particle sphere colour to blue.” For other proposals,
+        selected source snippets go to your configured AI provider. Review each change before applying it.
+        Applying restarts UniVerse and locks owner controls.
       </p>
+      {agentStatus?.message && <p role="status" className="my-2">{agentStatus.message}</p>}
+      {agentStatus && !agentStatus.supervised && <p className="hint">Start with npm run dev:all to enable supervised updates.</p>}
       <div className="flex flex-wrap gap-2 my-2">
-        <button className="primary" onClick={()=>send('agent.inspect')}>Inspect repository</button>
+        <button className="primary" disabled={agentStatus?.running} onClick={()=>send('agent.inspect')}>Inspect repository</button>
         <label className="flex items-center gap-1 text-xs">
           <input type="checkbox" checked={agentMigration} onChange={e=>setAgentMigration(e.target.checked)}/>
           Evaluate language migration
@@ -190,9 +195,9 @@ function Controls() {
       }}>
         <input value={agentGoal} maxLength={400} placeholder="Improvement goal (e.g. optimize voice queue)"
           onChange={e=>setAgentGoal(e.target.value)}/>
-        <button className="primary">Propose</button>
+        <button className="primary" disabled={agentStatus?.running}>Propose</button>
       </form>
-      {(agentStatus?.proposals || []).slice(0, 3).map(p => (
+      {[...(agentStatus?.proposals || [])].sort((a,b)=>Number(b.id===agentStatus?.review)-Number(a.id===agentStatus?.review)).map(p => (
         <div key={p.id} className="my-2 p-2 rounded border border-white/15 text-xs space-y-1">
           <div className="flex justify-between gap-2">
             <strong>{p.summary}</strong>
@@ -208,31 +213,34 @@ function Controls() {
               {p.verification.checks.map(c => `${c.name}=${c.passed ? 'PASS' : 'FAIL'}`).join(' · ')}
             </p>
           )}
-          {p.diffs.slice(0, 1).map(d => (
+          {p.verification?.checks.filter(c=>!c.passed).map(c=>(
+            <pre key={c.name} className="max-h-32 overflow-auto whitespace-pre-wrap">{c.detail}</pre>
+          ))}
+          {p.diffs.map(d => (
             <pre key={d.file} className="max-h-32 overflow-auto bg-black/40 p-1 rounded text-[10px] whitespace-pre-wrap">{d.diff}</pre>
           ))}
-          <div className="flex flex-wrap gap-2">
-            {p.status === 'pending_approval' && (
+          <fieldset disabled={agentStatus?.running} className="flex flex-wrap gap-2">
+            {p.status === 'pending_approval' && agentStatus?.supervised && (
               <button className="primary" onClick={()=>{
                 if (window.confirm(`Apply verified proposal "${p.summary}"? An automatic backup will be created.`)) {
                   send('agent.apply',{text:p.id,confirm:true})
                 }
               }}>Approve & Apply</button>
             )}
-            {p.status === 'draft' && (
+            {['draft','failed_checks','pending_approval'].includes(p.status) && (
               <button className="primary" onClick={()=>send('agent.verify',{text:p.id})}>Verify in sandbox</button>
             )}
-            {p.status === 'applied' && (
+            {p.status === 'applied' && agentStatus?.supervised && (
               <button className="primary" onClick={()=>{
                 if (window.confirm(`Rollback "${p.summary}" to pre-change backup?`)) {
                   send('agent.rollback',{text:p.id,confirm:true})
                 }
               }}>Rollback</button>
             )}
-            {p.status !== 'applied' && p.status !== 'rejected' && p.status !== 'rolled_back' && (
+            {['draft','pending_approval','failed_checks','advisory'].includes(p.status) && (
               <button className="primary" onClick={()=>send('agent.reject',{text:p.id})}>Reject</button>
             )}
-          </div>
+          </fieldset>
         </div>
       ))}
 

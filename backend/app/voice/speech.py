@@ -30,9 +30,19 @@ import numpy as np
 import soundfile as sf
 
 from app.config import LANGS, ROOT
+from app.voice.elevenlabs_config import (
+    DEFAULT_VOICE_IDS,
+    ElevenLabsClient,
+    ElevenLabsError,
+    get_voice_map,
+    resolve_language,
+    resolve_voice_id,
+)
 from app.voice.normalizer import PREVIEW_SENTENCES, segment_by_script, spoken
 from app.voice.player import AudioPlayer
 from app.voice.recognition import meter
+
+log = logging.getLogger("universe.voice.speech")
 
 EDGE_VOICES = {
     "edge:en-GB-RyanNeural": ("en", "Ryan · British Male (online neural)"),
@@ -87,8 +97,10 @@ def _decode_mp3_bytes(raw: bytes) -> tuple[np.ndarray, int]:
 
 
 class Speech:
-    def __init__(self, recognition):
+    def __init__(self, recognition, cfg=None):
         self.recognition = recognition
+        self.cfg = cfg
+        self.elevenlabs = ElevenLabsClient(cfg) if cfg is not None else None
         self.synth = None
         self.piper_session = None
         self.piper_cfg = None
@@ -98,6 +110,7 @@ class Speech:
         self.system: dict[str, str] = {}
         self.failures: set[str] = set()
         self.edge_available = False
+        self.local_loaded = False
         self.latency: int | None = None
         self.tts_ms: int | None = None
         self.selected = ""
@@ -107,10 +120,54 @@ class Speech:
             on_reference=self.recognition.playback,
         )
 
+    def elevenlabs_status(self) -> dict:
+        if self.elevenlabs is None:
+            return {"state": "unconfigured", "voices": dict(DEFAULT_VOICE_IDS)}
+        return self.elevenlabs.status()
+
+    async def aclose(self) -> None:
+        if self.elevenlabs is not None:
+            await self.elevenlabs.close()
+
+    def _register_elevenlabs_voices(self) -> None:
+        if self.elevenlabs is None or not self.elevenlabs.configured:
+            return
+        names = {
+            "en": "ElevenLabs · English",
+            "hi": "ElevenLabs · Hindi",
+            "mr": "ElevenLabs · Marathi",
+            "kn": "ElevenLabs · Kannada",
+        }
+        for lang, vid in get_voice_map(self.cfg).items():
+            key = f"elevenlabs:{lang}"
+            self.voices[key] = lang
+            self.voice_labels[key] = f"{names.get(lang, lang)} ({vid[:6]}…)"
+
+    def _should_skip_eager_local(self) -> bool:
+        """On Raspberry Pi 5 (4 GB), skip loading heavy local ONNX TTS when ElevenLabs is active."""
+        return (
+            self.cfg is not None
+            and getattr(self.cfg, "device_profile", "macos") == "raspberry_pi"
+            and self.elevenlabs is not None
+            and self.elevenlabs.available
+        )
+
     def load(self) -> None:
         self.voices.clear()
         self.voice_labels.clear()
         self.system.clear()
+        self._register_elevenlabs_voices()
+
+        if self._should_skip_eager_local():
+            log.info("Raspberry Pi profile with ElevenLabs active: deferring local TTS model loading.")
+            return
+
+        self._load_local_models()
+
+    def _load_local_models(self) -> None:
+        if self.local_loaded:
+            return
+        self.local_loaded = True
 
         # 1. Kokoro local neural British English & Hindi male voices
         try:
@@ -118,7 +175,13 @@ class Speech:
             model_path = ROOT / "models" / "kokoro-v1.0.int8.onnx"
             voices_path = ROOT / "models" / "voices-v1.0.bin"
             if model_path.exists() and voices_path.exists():
-                self.synth = Kokoro(str(model_path), str(voices_path))
+                import onnxruntime as ort
+                opts = ort.SessionOptions()
+                opts.intra_op_num_threads = 2
+                opts.inter_op_num_threads = 1
+                opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+                session = ort.InferenceSession(str(model_path), sess_options=opts, providers=["CPUExecutionProvider"])
+                self.synth = Kokoro.from_session(session, str(voices_path))
                 for voice in self.synth.get_voices():
                     if voice in KOKORO_LABELS:
                         lang = "hi" if voice.startswith("h") else "en"
@@ -195,7 +258,7 @@ class Speech:
                 "id": vid,
                 "lang": lang,
                 "label": self.voice_labels.get(vid, vid),
-                "online": vid.startswith("edge:"),
+                "online": vid.startswith(("edge:", "elevenlabs:")),
                 "fallback": vid.startswith("espeak-"),
             })
         return items
@@ -270,6 +333,8 @@ class Speech:
             return float(getattr(prefs, "speed_mr", prefs.speed))
         if lang == "hi":
             return float(getattr(prefs, "speed_hi", prefs.speed))
+        if lang == "kn":
+            return float(getattr(prefs, "speed_kn", prefs.speed))
         return float(getattr(prefs, "speed_en", prefs.speed))
 
     def _candidate_voices(self, lang: str, prefs, override_voice: str | None = None) -> list[str]:
@@ -278,6 +343,7 @@ class Speech:
         lang_pref = (
             getattr(prefs, "voice_mr", "auto") if lang == "mr"
             else getattr(prefs, "voice_hi", "auto") if lang == "hi"
+            else getattr(prefs, "voice_kn", "auto") if lang == "kn"
             else getattr(prefs, "voice_en", "auto") if lang == "en"
             else "auto"
         )
@@ -294,7 +360,6 @@ class Speech:
     def _default_chain(self, lang: str) -> list[str]:
         if lang == "mr":
             return [
-                "edge:mr-IN-ManoharNeural",
                 "piper:mr_IN-1",
                 "piper:mr_IN-0",
                 "piper:mr_IN-4",
@@ -305,7 +370,6 @@ class Speech:
             return [
                 "hm_omega",
                 "hm_psi",
-                "edge:hi-IN-MadhurNeural",
                 self.system.get("hi", ""),
                 "espeak-hi",
             ]
@@ -314,7 +378,6 @@ class Speech:
             "bm_daniel",
             "bm_lewis",
             "bm_fable",
-            "edge:en-GB-RyanNeural",
             "Daniel",
             self.system.get(lang, ""),
             f"espeak-{lang}",
@@ -353,6 +416,12 @@ class Speech:
         if not cleaned:
             return np.zeros(0, dtype=np.float32), 24000
         speed = self._preferred_speed(norm_lang, prefs)
+        if not raw:
+            # Give dense numerical phrases slightly more space than short replies.
+            if len(re.findall(r"\d+", text)) >= 3:
+                speed = max(0.8, speed * 0.95)
+            elif len(text) < 38 and text.endswith(("!", "?", "।")):
+                speed = min(1.6, speed * 1.025)
         options = self._candidate_voices(norm_lang, prefs, override_voice=override_voice)
         requested = override_voice if (override_voice and override_voice != "auto") else options[0] if options else ""
 
@@ -408,37 +477,124 @@ class Speech:
             return np.zeros(0, dtype=np.float32), target_rate
         return np.concatenate(pieces).astype(np.float32), target_rate
 
+    def _use_elevenlabs(self, lang: str, prefs, override_voice: str | None = None) -> bool:
+        if self.elevenlabs is None or not self.elevenlabs.available:
+            return False
+        norm_lang = resolve_language(lang)
+        if override_voice and override_voice != "auto":
+            return override_voice.startswith("elevenlabs:")
+        pref_map = {
+            "en": getattr(prefs, "voice_en", "auto"),
+            "hi": getattr(prefs, "voice_hi", "auto"),
+            "mr": getattr(prefs, "voice_mr", "auto"),
+            "kn": getattr(prefs, "voice_kn", "auto"),
+        }
+        chosen = pref_map.get(norm_lang, "auto")
+        return chosen == "auto" or chosen.startswith("elevenlabs:")
+
     async def speak(self, text_queue: asyncio.Queue, engine, lang: str, override_voice: str | None = None) -> None:
         """Pipelined speech synthesis + continuous playback.
 
-        Producer synthesizes phrase N+1 concurrently while AudioPlayer plays phrase N,
-        eliminating unnecessary inter-sentence gaps.
+        When ElevenLabs is configured and active, streams raw PCM chunks straight into the
+        bounded playback queue for low time-to-first-audio. Falls back cleanly to local
+        synthesis on API/network/quota failures without retry loops.
         """
         prefs = engine.prefs
-        pcm_queue: asyncio.Queue = asyncio.Queue(maxsize=4)
+        buf_size = int(getattr(self.cfg, "elevenlabs_buffer_size", 8)) if self.cfg is not None else 4
+        pcm_queue: asyncio.Queue = asyncio.Queue(maxsize=max(2, buf_size))
         self.player.on_meter = lambda frame, rate: engine.audio(meter(frame, rate))
+        fallback_allowed = getattr(self.cfg, "tts_fallback_provider", "local") != "none"
+
+        async def fallback_local(text: str, seq: int) -> None:
+            if not fallback_allowed:
+                engine.send(
+                    "assistant.error",
+                    message=f"ElevenLabs speech unavailable for {LANGS.get(lang, lang)}. Answer is on screen.",
+                )
+                return
+            if not self.local_loaded:
+                await asyncio.to_thread(self._load_local_models)
+            t0 = time.perf_counter()
+            pcm, rate = await asyncio.to_thread(self.render_mixed, text, lang, prefs, override_voice)
+            synth_ms = round((time.perf_counter() - t0) * 1000)
+            if self.warning:
+                engine.send("assistant.error", message=self.warning)
+                self.warning = ""
+            if len(pcm) > 0:
+                dur_ms = round(len(pcm) * 1000.0 / max(1, rate))
+                log.debug(
+                    "tts_chunk_done seq=%d synth_ms=%d dur_ms=%d voice=%s qdepth=%d",
+                    seq, synth_ms, dur_ms, self.selected, pcm_queue.qsize(),
+                )
+                await pcm_queue.put((pcm, rate, text, False))
 
         async def producer() -> None:
+            seq = 0
             try:
                 while (text := await text_queue.get()) is not None:
                     if not text.strip():
                         continue
-                    try:
-                        pcm, rate = await asyncio.to_thread(
-                            self.render_mixed, text, lang, prefs, override_voice
+                    seq += 1
+                    t0 = time.perf_counter()
+                    log.debug("tts_chunk_start seq=%d chars=%d lang=%s", seq, len(text), lang)
+                    used_eleven = False
+                    if self._use_elevenlabs(lang, prefs, override_voice=override_voice):
+                        norm_lang = resolve_language(lang)
+                        cleaned = spoken(text, norm_lang)
+                        if not cleaned:
+                            continue
+                        speed = self._preferred_speed(norm_lang, prefs)
+                        # Map UniVerse speed prefs (0.8..1.6) conservatively into ElevenLabs range (0.7..1.2)
+                        el_speed = round(max(0.7, min(1.2, 1.0 + (speed - 1.0) * 0.45)), 2)
+                        voice_override = (
+                            resolve_voice_id(override_voice.split(":", 1)[1], self.cfg)
+                            if (override_voice and override_voice.startswith("elevenlabs:"))
+                            else None
                         )
-                        if self.warning:
-                            engine.send("assistant.error", message=self.warning)
-                            self.warning = ""
-                        if len(pcm) > 0:
-                            await pcm_queue.put((pcm, rate, text))
+                        emitted_any = False
+                        try:
+                            async for pcm, rate in self.elevenlabs.stream_pcm(
+                                cleaned, norm_lang, speed=el_speed, voice_id_override=voice_override
+                            ):
+                                if not emitted_any:
+                                    self.tts_ms = round((time.perf_counter() - t0) * 1000)
+                                    self.selected = f"elevenlabs:{norm_lang}"
+                                    self.selected_by_lang[norm_lang] = self.selected
+                                    await pcm_queue.put((pcm, rate, text, False))
+                                    emitted_any = True
+                                else:
+                                    await pcm_queue.put((pcm, rate, "", True))
+                            used_eleven = emitted_any
+                        except ElevenLabsError as exc:
+                            log.warning("elevenlabs_fallback seq=%d lang=%s reason=%s", seq, norm_lang, exc)
+                            if not emitted_any:
+                                try:
+                                    await fallback_local(text, seq)
+                                    continue
+                                except Exception:
+                                    engine.send(
+                                        "assistant.error",
+                                        message=f"No working voice available for {LANGS.get(lang, lang)}. Answer is on screen.",
+                                    )
+                            else:
+                                engine.send(
+                                    "assistant.error",
+                                    message="ElevenLabs stream interrupted; continuing with local fallback next.",
+                                )
+                        if used_eleven:
+                            continue
+                    try:
+                        await fallback_local(text, seq)
                     except Exception:
+                        log.warning("tts_chunk_failed seq=%d lang=%s", seq, lang)
                         engine.send(
                             "assistant.error",
                             message=f"No working voice available for {LANGS.get(lang, lang)}. Answer is on screen.",
                         )
             finally:
-                await pcm_queue.put(None)
+                # Cancellation can leave a full queue without a consumer.
+                if not asyncio.current_task().cancelling():
+                    await pcm_queue.put(None)
 
         def on_first_audio() -> None:
             self.latency = round((time.monotonic() - engine.started) * 1000)
@@ -469,17 +625,15 @@ class Speech:
                 on_text=on_text,
             )
         except asyncio.CancelledError:
-            self.player.cancel()
             prod_task.cancel()
             await asyncio.gather(prod_task, return_exceptions=True)
             raise
         except Exception:
             engine.send("assistant.error", message="Speech output unavailable. The answer is on screen.")
-            while not text_queue.empty():
-                try:
-                    text_queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
+            prod_task.cancel()
+            await asyncio.gather(prod_task, return_exceptions=True)
+            while await text_queue.get() is not None:
+                pass
         finally:
             if not prod_task.done():
                 prod_task.cancel()

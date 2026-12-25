@@ -8,9 +8,12 @@ from __future__ import annotations
 
 from collections import deque
 from difflib import SequenceMatcher
+import logging
 import re
 import time
 from typing import Literal
+
+log = logging.getLogger("universe.voice.duplex")
 
 TurnIntent = Literal[
     "none",
@@ -25,23 +28,26 @@ TurnIntent = Literal[
 ]
 
 _STOP_RE = re.compile(
-    r"^(?:stop(?: speaking| talking| now)?|enough|cancel|be quiet|quiet|shut up|"
+    r"^(?:please )?(?:stop(?: speaking| talking| now)?|enough|cancel|be quiet|quiet|shut up|"
     r"रुको|रुक जाओ|बस करो|चुप हो जाओ|चुप|"
-    r"थांब|बस कर|बोलणं थांबव|राहू दे)(?:[\s,।.!?]+|$)",
+    r"थांब|बस कर|बोलणं थांबव|राहू दे|"
+    r"ನಿಲ್ಲಿಸು|ನಿಲ್ಲಿಸಿ|ಸಾಕು|ಮಾತು ನಿಲ್ಲಿಸು)(?:[\s,।.!?]+|$)",
     re.I,
 )
 
 _PAUSE_RE = re.compile(
-    r"^(?:wait(?: a (?:sec|second|moment|minute))?|hold on|pause(?: that)?|one (?:sec|second|moment)|"
+    r"^(?:please )?(?:wait(?: a (?:sec|second|moment|minute))?|hold on|pause(?: that)?|one (?:sec|second|moment)|"
     r"जरा रुको|एक मिनट|थोड़ा रुको|"
-    r"जरा थांब|एक मिनिट|थोडं थांब)(?:[\s,।.!?]+|$)",
+    r"जरा थांब|एक मिनिट|थोडं थांब|"
+    r"ಒಂದು ಕ್ಷಣ|ಸ್ವಲ್ಪ ತಡಿ|ತಡಿ)(?:[\s,।.!?]+|$)",
     re.I,
 )
 
 _CONTINUE_RE = re.compile(
     r"^(?:continue|go on|keep going|carry on|resume|please continue|go ahead|"
     r"आगे बताओ|आगे बोलो|जारी रखो|चलाओ|"
-    r"पुढे सांग|पुढे बोल|चालू ठेव|सुरू ठेव)[!?.।,\s]*$",
+    r"पुढे सांग|पुढे बोल|चालू ठेव|सुरू ठेव|"
+    r"ಮುಂದುವರಿಸು|ಮುಂದುವರಿಸಿ|ಮುಂದೆ ಹೇಳು)[!?.।,\s]*$",
     re.I,
 )
 
@@ -49,7 +55,8 @@ _REPEAT_RE = re.compile(
     r"^(?:(?:can you |please )?(?:repeat|explain)(?: that| it)?(?: again)?|"
     r"say that again|what did you say|come again|pardon|"
     r"फिर से (?:बताओ|बोलो|समझाओ)|दोबारा बताओ|"
-    r"पुन्हा सांग|परत सांग|पुन्हा समजावून सांग)[!?.।,\s]*$",
+    r"पुन्हा सांग|परत सांग|पुन्हा समजावून सांग|"
+    r"ಮತ್ತೆ ಹೇಳು|ಮತ್ತೆ ಹೇಳಿ|ಪುನಃ ಹೇಳು)[!?.।,\s]*$",
     re.I,
 )
 
@@ -65,7 +72,8 @@ _BACKCHANNEL_RE = re.compile(
     r"hmm+|aha|nice|good|great|cool|fine|"
     r"haan|han|accha|theek hai|thik hai|sahi hai|ji|"
     r"हाँ|हां|अच्छा|ठीक है|जी|सही|"
-    r"हो|होय|बरोबर|छान|ठीक आहे|अच्छा|हं)[!?.।,\s]*$",
+    r"हो|होय|बरोबर|छान|ठीक आहे|अच्छा|हं|"
+    r"ಹೌದು|ಸರಿ|ಚೆನ್ನಾಗಿದೆ|ಹೂಂ)[!?.।,\s]*$",
     re.I,
 )
 
@@ -79,13 +87,13 @@ _HESITATION_END_RE = re.compile(
 
 
 def _norm(text: str) -> str:
-    return re.sub(r"\W+", " ", text.lower()).strip()
+    return re.sub(r"[^\w\u0900-\u0963]+", " ", text.lower()).strip()
 
 
 class DuplexTurnManager:
     """Tracks full-duplex conversational state across simultaneous listen/speak."""
 
-    def __init__(self, spoken_history_size: int = 8, echo_window_s: float = 6.0):
+    def __init__(self, spoken_history_size: int = 8, echo_window_s: float = 12.0):
         self.echo_window_s = echo_window_s
         self.spoken_history: deque[tuple[float, str]] = deque(maxlen=spoken_history_size)
         self.paused_phrases: deque[str] = deque(maxlen=32)
@@ -109,19 +117,38 @@ class DuplexTurnManager:
         phrase = _norm(text)
         if not phrase:
             return False
+        raw = text.strip()
         # Never treat explicit stop/pause commands as self-echo
-        if _STOP_RE.match(text.strip()) or _PAUSE_RE.match(text.strip()):
+        if _STOP_RE.match(raw) or _PAUSE_RE.match(raw):
             return False
+        # Do not suppress explicit user correction/question starts as echo
+        is_user_lead = bool(re.match(
+            r"^(?:no|actually|instead|sorry|why|how|what|who|when|where|can you|could you|"
+            r"नहीं|नाही|अरे|मला|मुझे|पण|लेकिन|काय|क्या)\b",
+            raw,
+            re.I,
+        ))
         now = time.monotonic()
+        phrase_tokens = [tok for tok in phrase.split() if len(tok) >= 3]
         for ts, spoken_norm in list(self.spoken_history):
             if now - ts > self.echo_window_s:
                 continue
             if len(phrase) >= 6 and phrase in spoken_norm:
                 self.echo_rejected += 1
+                log.debug("echo_rejected reason=substring phrase=%r", phrase[:60])
                 return True
-            if SequenceMatcher(None, phrase, spoken_norm).ratio() > 0.65:
+            if len(phrase) >= 8 and SequenceMatcher(None, phrase, spoken_norm).ratio() > 0.84:
                 self.echo_rejected += 1
+                log.debug("echo_rejected reason=fuzzy phrase=%r", phrase[:60])
                 return True
+            # Handle slightly garbled echo fragments from longer spoken sentences
+            if not is_user_lead and len(phrase_tokens) >= 3:
+                spoken_tokens = set(spoken_norm.split())
+                overlap = sum(1 for tok in phrase_tokens if tok in spoken_tokens) / len(phrase_tokens)
+                if overlap >= 0.67:
+                    self.echo_rejected += 1
+                    log.debug("echo_rejected reason=token_overlap=%.2f phrase=%r", overlap, phrase[:60])
+                    return True
         return False
 
     def classify(self, text: str, assistant_speaking: bool = False) -> tuple[TurnIntent, str]:
